@@ -93,34 +93,44 @@ Notes below on Azure Setup are relevant to deployment, but I wanted to separate 
 
 Deployments are built by GitHub Actions (`.github/workflows/deploy.yml`): the workflow runs
 `npm ci` + lint on a Windows runner, packages the app **with node_modules included**, and pushes
-the prebuilt zip to the app service. The app service never runs npm, so deploy downtime is only
-the zip-extract + iisnode restart, and there is no on-box install to fail or corrupt.
+the prebuilt zip to the app service, which extracts it into `C:\home\site\wwwroot`. The app
+service never runs npm, so there is no on-box install to fail or corrupt.
 
 Requirements for the pipeline (one-time setup):
 
-- Repository secrets holding each service's publish profile (portal → app service →
+- Secrets holding each service's publish profile (portal → app service →
   "Download publish profile"): `AZURE_WEBAPP_PUBLISH_PROFILE_UNITTEST`,
   `AZURE_WEBAPP_PUBLISH_PROFILE_DEVELOP`, and `AZURE_WEBAPP_PUBLISH_PROFILE_PRODUCTION_STAGING`
   (that last one is the **staging slot's** profile, not the production app's).
-- The old Deployment Center GitHub sync must be **disconnected on each service BEFORE its first
-  pipeline deploy** (portal → app service → Deployment Center → Disconnect). While it is
-  connected, Kudu keeps a "deployment branch" setting that makes every zip deploy fail with
-  `ChangeSetId(develop) does not match ...` — and it would double-deploy on each push besides.
+- The App Service's Deployment Center must not be connected to the repository (portal → app
+  service → Deployment Center → Disconnect). While it is connected, Kudu keeps a "deployment
+  branch" setting that makes every zip deploy fail with `ChangeSetId(develop) does not match ...`,
+  and it would double-deploy on each push besides.
+- `WEBSITE_RUN_FROM_PACKAGE` must be absent or `0` on every service and on the production
+  staging slot, so that the zip is extracted. With it set to `1`, the zip is mounted read-only
+  instead, which the app is not set up for: it answers every request with an empty 500.
+  - When the pipeline was set up in July 2026, this README said the opposite: set
+    `WEBSITE_RUN_FROM_PACKAGE` = `1` on every service, with `PARSE_SERVER_LOGS_FOLDER` pointing
+    parse-server's logs out of the read-only app folder. In December 2026, at the production
+    cutover, we found that develop and unittest had only ever run with the zip extracted (develop
+    has no such setting, unittest has `0`), and the staging slot answered empty 500s until the
+    setting was removed.
+  - We would still prefer to run from a package: no slow extract (extracting has failed outright
+    on our small instances), an atomic cutover, and no leftover files in wwwroot (see
+    "troubleshooting a failed deployment" below). We haven't got it working yet, and the cause
+    of the 500s is not known.
 - `iisnode.yml` (in the repo) pins the node.exe the app runs under; keep it in sync with the
   `WEBSITE_NODE_DEFAULT_VERSION` app setting when upgrading Node. Notes on this file:
   - It is deliberately minimal and comment-free: iisnode's parser is line-based (not real
     YAML), and Kudu's generated format — double quotes, backslashes — is the known-good shape.
     YAML linters flag the backslashes as invalid escapes; ignore them and don't "fix" the quoting.
-  - `loggingEnabled: false` because with `WEBSITE_RUN_FROM_PACKAGE` the app folder is read-only
-    and iisnode cannot write its stdout/stderr logs there (that failure 500s every request).
-    parse-server's own logs (see `PARSE_SERVER_LOGS_FOLDER`) are the useful ones and still work.
-- App settings on every service (and the production staging slot):
-  - `WEBSITE_RUN_FROM_PACKAGE` = `1` — the app runs directly from a read-only mount of the
-    deployed zip. No extraction into wwwroot (extraction is slow and has failed outright on
-    our small instances), and cutover is atomic.
-  - `PARSE_SERVER_LOGS_FOLDER` = `C:\home\LogFiles\parse-server` — with wwwroot read-only,
-    parse-server can't write its default `./logs` folder. (iisnode's own logs are similarly
-    redirected by `logDirectory` in iisnode.yml.)
+  - `loggingEnabled: false`, so iisnode keeps no stdout/stderr log. parse-server's own logs, in
+    `C:\home\site\wwwroot\logs`, are the useful ones.
+- Before a service's first pipeline deploy, empty its `node_modules` (see "troubleshooting a
+  failed deployment" below). The extract writes the new files over whatever is in wwwroot and does
+  not delete the rest, so packages left by an earlier `npm install` on the box (the Deployment
+  Center sync, or one run in the Kudu console) stay. Node loads a leftover nested package in
+  preference to the new top-level one.
 
 A one-off deploy of any single service can be run from the GitHub Actions tab
 ("build-and-deploy" → Run workflow → pick the target).
@@ -138,30 +148,34 @@ To monitor: the workflow run in the GitHub Actions tab. Downtime during a deploy
 extract + restart window, during which the dashboard and the library part of the website are
 down or stale.
 
-#### troubleshooting a failed deployment (legacy Deployment Center sync only)
+#### troubleshooting a failed deployment
 
-This section applies only to services still deployed by the legacy Deployment Center git sync
-(production, until its cutover) — the GitHub Actions pipeline never runs npm on the app service.
+Symptom: the deploy job succeeds, but `/parse/health` answers 500 with an empty body for more
+than a few minutes, and nothing new appears in `C:\home\site\wwwroot\logs`. With "Detailed error
+messages" turned on (App Service logs), `C:\home\LogFiles\DetailedErrors` shows
+`HTTP Error 500.1002`, module iisnode, error code `0x00000002`. That means node.exe started but the
+app exited before it began listening, so iisnode found no named pipe to connect to.
 
-The legacy build runs `npm install` **on the app service itself**, which is slow and can be killed
-mid-install (Kudu aborts any build step that produces no output for 60 seconds; the app setting
-`SCM_COMMAND_IDLE_TIMEOUT` = `1800` raises that and should be set on every service).
+To see why the app exits, run it by hand in the Kudu console
+(`https://<app-service>.scm.azurewebsites.net` → Debug console → CMD). The console has the
+service's app settings, so a successful start connects to that service's database:
 
-An interrupted install can leave `node_modules` corrupted in a way `npm install` will NOT
-self-heal: a package directory whose `package.json` survives but whose files are gone (a "husk").
-Symptom: the app (or the `patch-package` postinstall during the next deploy) crashes with
-`Cannot find module '...'` or `Please verify that the package.json has a valid "main" entry`,
-even though the package's folder exists, and redeploying doesn't fix it. This happened 2026-07-07
-(`isarray` husk broke every subsequent deploy).
+```
+cd C:\home\site\wwwroot
+"C:\Program Files (x86)\nodejs\22.22.2\node.exe" index.js
+```
 
-Recovery:
+(use the node.exe path from `iisnode.yml`). A healthy start prints
+`bloom-parse-server running on port 1337.`
 
-1. Kudu console (`https://<app-service>.scm.azurewebsites.net` → Debug console → CMD):
-   `cd C:\home\site\wwwroot` then `move node_modules node_modules.broken`
+If the error comes from a package under `node_modules` — for example `pathRegexp is not a
+function` from `node_modules\parse-dashboard\node_modules\express`, or `Cannot find module` for a
+package whose folder exists — wwwroot holds packages that the deployed zip did not bring. Recover:
+
+1. In the Kudu console: `cd C:\home\site\wwwroot` then `move node_modules node_modules.old`
    (renaming is instant; deleting takes ages on these instances).
-2. Deployment Center → Sync, and watch the log. The install truly completed only if you see
-   the postinstall line `Applying patches... parse-server+<version>.patch ✔`.
-3. Verify the site works, then delete `node_modules.broken` whenever convenient.
+2. Re-run the deploy job for that service from the GitHub Actions tab.
+3. Verify the site works, then delete `node_modules.old` whenever convenient.
 
 #### master branch
 
@@ -170,10 +184,16 @@ Production uses a staging slot with a manual swap. Once changes have been merged
 
 1. Go to the Azure portal (portal.azure.com). Access must be granted by LTOps.
 2. Wait for the "build-and-deploy" workflow run on `master` to finish (GitHub Actions tab).
-3. Open the bloom-parse-server-production app service and click Swap.
-4. Review settings changes to make sure no app service settings are getting changed accidentally.
-5. Click Swap.
-6. The swap takes a couple of minutes; the site stays up (that is the point of the slot).
+3. Check the staging slot at https://bloom-parse-server-production-staging.azurewebsites.net:
+   `/parse/health` answers `{"status":"ok"}`, and the dashboard and a sign-in work.
+4. Open the bloom-parse-server-production app service and click Swap.
+5. Review settings changes to make sure no app service settings are getting changed accidentally.
+   Settings that are not marked as deployment-slot settings (such as
+   `WEBSITE_NODE_DEFAULT_VERSION`) travel with the code, so the preview lists each such setting
+   whose value differs between the slots.
+6. Click Swap.
+7. The swap takes a couple of minutes; the site stays up (that is the point of the slot).
+   Afterwards the staging slot holds the previous production code, and a swap back restores it.
 
 #### modifying the schema
 
