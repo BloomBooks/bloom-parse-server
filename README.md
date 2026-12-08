@@ -6,7 +6,7 @@ Here is the full [Parse Server guide](http://docs.parseplatform.org/parse-server
 
 ### Set Up For Local Development
 
-1. Make sure you have Node 16.13.
+1. Make sure you have Node 22 (or 24; see the engines field in package.json).
 
    `node --version`
 
@@ -14,7 +14,7 @@ Here is the full [Parse Server guide](http://docs.parseplatform.org/parse-server
 
    `npm install`
 
-1. Install mongodb server
+1. Install mongodb server (version 8.0.x, to match the live clusters)
 
 1. Give mongodb a blank directory to work with (create it first if it doesn't exist), and run it:
 
@@ -91,34 +91,89 @@ curl -X POST \
 
 Notes below on Azure Setup are relevant to deployment, but I wanted to separate out the exact steps a developer would go through to deploy changes.
 
+Deployments are built by GitHub Actions (`.github/workflows/deploy.yml`): the workflow runs
+`npm ci` + lint on a Windows runner, packages the app **with node_modules included**, and pushes
+the prebuilt zip to the app service. The app service never runs npm, so deploy downtime is only
+the zip-extract + iisnode restart, and there is no on-box install to fail or corrupt.
+
+Requirements for the pipeline (one-time setup):
+
+- Repository secrets holding each service's publish profile (portal → app service →
+  "Download publish profile"): `AZURE_WEBAPP_PUBLISH_PROFILE_UNITTEST`,
+  `AZURE_WEBAPP_PUBLISH_PROFILE_DEVELOP`, and `AZURE_WEBAPP_PUBLISH_PROFILE_PRODUCTION_STAGING`
+  (that last one is the **staging slot's** profile, not the production app's).
+- The old Deployment Center GitHub sync must be **disconnected on each service BEFORE its first
+  pipeline deploy** (portal → app service → Deployment Center → Disconnect). While it is
+  connected, Kudu keeps a "deployment branch" setting that makes every zip deploy fail with
+  `ChangeSetId(develop) does not match ...` — and it would double-deploy on each push besides.
+- `iisnode.yml` (in the repo) pins the node.exe the app runs under; keep it in sync with the
+  `WEBSITE_NODE_DEFAULT_VERSION` app setting when upgrading Node. Notes on this file:
+  - It is deliberately minimal and comment-free: iisnode's parser is line-based (not real
+    YAML), and Kudu's generated format — double quotes, backslashes — is the known-good shape.
+    YAML linters flag the backslashes as invalid escapes; ignore them and don't "fix" the quoting.
+  - `loggingEnabled: false` because with `WEBSITE_RUN_FROM_PACKAGE` the app folder is read-only
+    and iisnode cannot write its stdout/stderr logs there (that failure 500s every request).
+    parse-server's own logs (see `PARSE_SERVER_LOGS_FOLDER`) are the useful ones and still work.
+- App settings on every service (and the production staging slot):
+  - `WEBSITE_RUN_FROM_PACKAGE` = `1` — the app runs directly from a read-only mount of the
+    deployed zip. No extraction into wwwroot (extraction is slow and has failed outright on
+    our small instances), and cutover is atomic.
+  - `PARSE_SERVER_LOGS_FOLDER` = `C:\home\LogFiles\parse-server` — with wwwroot read-only,
+    parse-server can't write its default `./logs` folder. (iisnode's own logs are similarly
+    redirected by `logDirectory` in iisnode.yml.)
+
+A one-off deploy of any single service can be run from the GitHub Actions tab
+("build-and-deploy" → Run workflow → pick the target).
+
 #### develop branch
 
-Once changes have been pushed to the `develop` branch,
+Changes pushed to the `develop` branch are deployed automatically by the workflow to
+**bloom-parse-server-develop** (no staging slot; it goes live when the deploy job finishes).
 
-1. Go to the Azure portal (portal.azure.com). Access must be granted by LTOps.
-2. Open the bloom-parse-server-develop app service.
-3. Open Deployment slots.
-   - Note that steps 2 and 3 can be skipped by opening the staging app service directly.
-4. Open bloom-parse-server-develop-staging.
-5. Open "Deployment Center" for the staging app service.
-6. Wait until your changes have been successfully deployed (check the status column).
-7. Repeat steps 2 and 3.
-8. Click Swap.
-9. Review settings changes to make sure no app service settings are getting changed accidentally.
-10. Click Swap.
-11. Deployment and restart of the service can take several minutes.
-    - During this time, the dashboard and library part of the website will be down.
+**bloom-parse-server-unittest** deploys only when triggered manually (GitHub Actions tab →
+"build-and-deploy" → Run workflow → target `unittest`). The two services share slow hardware,
+so they deliberately do not deploy together — and unittest updates should be a conscious choice.
 
-Note that changes in the `develop` branch will be automatically deployed to the unittest instance.
+To monitor: the workflow run in the GitHub Actions tab. Downtime during a deploy is the
+extract + restart window, during which the dashboard and the library part of the website are
+down or stale.
+
+#### troubleshooting a failed deployment (legacy Deployment Center sync only)
+
+This section applies only to services still deployed by the legacy Deployment Center git sync
+(production, until its cutover) — the GitHub Actions pipeline never runs npm on the app service.
+
+The legacy build runs `npm install` **on the app service itself**, which is slow and can be killed
+mid-install (Kudu aborts any build step that produces no output for 60 seconds; the app setting
+`SCM_COMMAND_IDLE_TIMEOUT` = `1800` raises that and should be set on every service).
+
+An interrupted install can leave `node_modules` corrupted in a way `npm install` will NOT
+self-heal: a package directory whose `package.json` survives but whose files are gone (a "husk").
+Symptom: the app (or the `patch-package` postinstall during the next deploy) crashes with
+`Cannot find module '...'` or `Please verify that the package.json has a valid "main" entry`,
+even though the package's folder exists, and redeploying doesn't fix it. This happened 2026-07-07
+(`isarray` husk broke every subsequent deploy).
+
+Recovery:
+
+1. Kudu console (`https://<app-service>.scm.azurewebsites.net` → Debug console → CMD):
+   `cd C:\home\site\wwwroot` then `move node_modules node_modules.broken`
+   (renaming is instant; deleting takes ages on these instances).
+2. Deployment Center → Sync, and watch the log. The install truly completed only if you see
+   the postinstall line `Applying patches... parse-server+<version>.patch ✔`.
+3. Verify the site works, then delete `node_modules.broken` whenever convenient.
 
 #### master branch
 
-Once changes have been merged to the `master` branch,
+Production uses a staging slot with a manual swap. Once changes have been merged to the
+`master` branch, the workflow deploys them to the staging slot; then:
 
-1. Follow the same steps as develop except the app service names are
-
-   - bloom-parse-server-production
-   - bloom-parse-server-production-staging
+1. Go to the Azure portal (portal.azure.com). Access must be granted by LTOps.
+2. Wait for the "build-and-deploy" workflow run on `master` to finish (GitHub Actions tab).
+3. Open the bloom-parse-server-production app service and click Swap.
+4. Review settings changes to make sure no app service settings are getting changed accidentally.
+5. Click Swap.
+6. The swap takes a couple of minutes; the site stays up (that is the point of the slot).
 
 #### modifying the schema
 
@@ -172,12 +227,24 @@ Each is backed by a single mongodb at mongodb.com. This is how they were made:
 
      - probably obsolete now that we don't use the built-in email feature; currently the same as SERVER_URL
 
-4. In the App Service's Deployment settings, add a slot for staging and point that staging app service at this github repository,
-   with the appropriate branch. A few minutes later, parse-server will be running on the staging app service.
-   Note that Azure apparently does the `npm install` automatically, as needed.
-   The staging app service automatically redeploys when github notifies it of a check in on the branch it is watching.
-   The staging app service can then be swapped out with the live one.
-   See the deployment section above for detailed steps.
+   - PARSE_SERVER_MASTER_KEY_IPS
+
+     - "0.0.0.0/0,::/0" to allow master-key use from anywhere.
+     - Note: it must be `::/0`, not `::0`; parse-server does not recognize `::0` as allow-all
+       (see UPGRADE-PLAN.md 5.1 — this once broke master-key access entirely).
+
+   - WEBSITE_NODE_DEFAULT_VERSION
+
+     - the Node version the app service runs (22.22.2 as of July 2026).
+     - Not marked as a deployment-slot setting, so it travels with a slot swap.
+
+4. Deployments come from the GitHub Actions workflow (see the Deployment section above): download
+   the service's publish profile, add it as the corresponding repository secret, and add the
+   service to `.github/workflows/deploy.yml`. Do NOT connect the App Service's Deployment Center
+   to the repository — that legacy path builds on the app service itself and conflicts with the
+   workflow. For production only, the workflow targets a staging slot
+   (bloom-parse-server-production-staging), which is then swapped with the live one; unittest and
+   develop deploy directly with no slot.
 
 5. We never touch the schema using the Parse Dashboard or letting queries automagically add classes or fields.
    Instead, we set up the schema using a Cloud Code function `setupTables`.
